@@ -39,6 +39,69 @@ def config_path() -> Path:
     return path
 
 
+def settings_path() -> Path:
+    """Return the global utility settings path beside the pair registry."""
+    return config_path().with_name("settings.csv")
+
+
+def conversion_workspace() -> str:
+    """Read the global remote folder used for temporary Google Doc conversion."""
+    path = settings_path()
+    if not path.exists():
+        raise ConfigError(
+            f"Conversion workspace is not configured. Add it with `gdrive-md workspace set`. "
+            f"Settings file: {path}"
+        )
+    try:
+        with path.open(encoding="utf-8", newline="") as source:
+            reader = csv.DictReader(source)
+            if reader.fieldnames != ["key", "value"]:
+                raise ConfigError(f"Invalid header in {path}; expected: key,value")
+            values = {row.get("key", "").strip(): row.get("value", "").strip() for row in reader}
+    except ConfigError:
+        raise
+    except (OSError, csv.Error) as error:
+        raise ConfigError(f"Unable to read settings {path}: {error}") from error
+
+    workspace = values.get("conversion_workspace", "")
+    if ":" not in workspace or workspace.endswith(":") or workspace.lower().endswith(".md"):
+        raise ConfigError(
+            f"Invalid conversion workspace in {path}; expected a remote folder such as "
+            "`my-drive:_tmp`."
+        )
+    return workspace.rstrip("/")
+
+
+def save_conversion_workspace(workspace: str) -> Path:
+    """Persist the global remote folder used for temporary conversion."""
+    workspace = workspace.strip().rstrip("/")
+    if ":" not in workspace or workspace.endswith(":") or workspace.lower().endswith(".md"):
+        raise ConfigError("Conversion workspace must be a remote folder such as `my-drive:_tmp`.")
+    path = settings_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary_name: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            newline="",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            delete=False,
+        ) as temporary:
+            writer = csv.writer(temporary)
+            writer.writerow(["key", "value"])
+            writer.writerow(["conversion_workspace", workspace])
+            temporary_name = temporary.name
+        Path(temporary_name).replace(path)
+    except OSError as error:
+        if temporary_name:
+            Path(temporary_name).unlink(missing_ok=True)
+        raise ConfigError(f"Unable to write settings {path}: {error}") from error
+    logger.debug("Saved conversion workspace %s to %s", workspace, path)
+    return path
+
+
 def validate_name(name: str) -> None:
     if not _PAIR_NAME.fullmatch(name):
         raise ConfigError(

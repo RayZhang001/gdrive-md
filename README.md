@@ -11,6 +11,8 @@ It supports a workflow in which collaborators edit a native Google Doc while a M
 * Pull a Google Doc into a local Markdown file.
 * Align a local file with Google Docs' exported Markdown formatting when meaningful content matches.
 * Push Markdown into an existing native Google Doc without creating a second document.
+* Patch supported Markdown structures through revision-locked Google Docs API operations so
+  localized changes retain useful version history.
 * Require explicit permission before creating a missing remote document.
 * Preview pushes with rclone's dry-run mode.
 * List Drive objects and IDs.
@@ -18,6 +20,13 @@ It supports a workflow in which collaborators edit a native Google Doc while a M
 * Revoke link access previously created by `rclone link`.
 
 The comparison normalizer is read-only. Pull and push operations transfer the original Markdown rather than rewriting it through the normalizer.
+
+## Documentation
+
+* [Google Cloud and rclone setup](docs/google-cloud-setup.md) explains API enablement, OAuth scopes, custom client configuration, token handling, and troubleshooting.
+* [Synchronization and Google Docs version history](docs/synchronization-model.md) explains semantic versus exact comparison, rclone replacement, and history-preserving structural patching.
+* [Feature comparison and implementation tracker](docs/feature-comparison.md) records supported
+  behavior, known limitations, priorities, and relevant external implementations.
 
 ## Prerequisites
 
@@ -270,6 +279,45 @@ Google Drive's Markdown import operation replaces the full contents of an existi
 The CLI warns before performing such an update. True granular Google Docs revision history requires a separate synchronization strategy based on the Google Docs API `documents.batchUpdate` method and structural Markdown-to-Google-Docs translation. The current rclone import-based `push` does not provide that behavior.
 
 For history-sensitive documents, prefer editing in Google Docs and using `pull`. Use rclone-based `push` only when accepting the full-document revision behavior.
+
+## History-preserving structural patch
+
+Use `patch` to update supported document structures through localized, revision-locked Google Docs
+API operations:
+
+```bash
+gdrive-md workspace set 'my-drive:_tmp'
+gdrive-md diff project-notes
+gdrive-md patch project-notes --dry-run
+gdrive-md patch project-notes
+```
+
+The workspace is global utility configuration, not part of an individual pair. It should point to
+a dedicated `_tmp` folder outside shared departmental storage. `patch` creates its temporary native
+Google Doc there so Google's importer can interpret the local Markdown. The temporary document is
+moved to Drive trash after planning or patching unless `--keep-temporary` is passed for
+troubleshooting.
+
+Inspect the configured location with:
+
+```bash
+gdrive-md workspace show
+```
+
+The setting is stored in `~/.config/gdrive-md/settings.csv` by default. It is shared by every saved
+pair; each pair continues to contain only its local file and actual target remote.
+
+The command currently supports paragraphs, headings, inline text styles, links, top-level lists,
+regular tables, table-cell changes, multiple change regions, and deletion-only block changes. It
+refuses unsupported document structures and never falls back to rclone replacement.
+
+Before conversion or modification, `patch` displays the meaningful remote-to-local content diff.
+If that comparison finds no meaningful changes, the command exits without creating a temporary
+document.
+
+Revision locking protects against an edit made after the target was read. Until stored three-way
+snapshots are implemented, it does not distinguish an older local file from remote edits that were
+already present before planning. Review `diff` immediately before `patch`.
 
 If the remote path does not exist, `push` stops instead of silently creating another document. To intentionally create a new native Google Doc:
 

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import logging
+import time
+import uuid
 from enum import Enum
 from pathlib import Path
 from typing import Annotated
@@ -13,6 +15,8 @@ from rich.logging import RichHandler
 from rich.text import Text
 
 from gdrive_md import __version__, config, rclone
+from gdrive_md.docs_patch import PatchError, StructuralPatcher, build_plan
+from gdrive_md.google_api import DocsClient, GoogleApiError
 from gdrive_md.markdown import markdown_diff
 
 app = typer.Typer(
@@ -25,6 +29,8 @@ console = Console()
 error_console = Console(stderr=True)
 pair_app = typer.Typer(help="Manage frequently used local/remote path pairs.")
 app.add_typer(pair_app, name="pair")
+workspace_app = typer.Typer(help="Manage the global temporary conversion workspace.")
+app.add_typer(workspace_app, name="workspace")
 logger = logging.getLogger(__name__)
 
 
@@ -372,6 +378,121 @@ def push(
     logger.info("Push completed; dry_run=%s", dry_run)
 
 
+def _wait_for_remote_object(remote_path: str, *, attempts: int = 5) -> rclone.RemoteObject:
+    last_error: rclone.RcloneError | None = None
+    for attempt in range(attempts):
+        try:
+            return rclone.stat(remote_path)
+        except rclone.RcloneError as error:
+            last_error = error
+            if attempt + 1 < attempts:
+                time.sleep(1)
+    raise rclone.RcloneError(str(last_error))
+
+
+@app.command()
+def patch(
+    target: Target,
+    remote_path: OptionalRemotePath = None,
+    dry_run: Annotated[
+        bool,
+        typer.Option(help="Build and display the structural plan without changing the target."),
+    ] = False,
+    yes: Annotated[
+        bool,
+        typer.Option("--yes", "-y", help="Apply the reviewed structural patch without prompting."),
+    ] = False,
+    keep_temporary: Annotated[
+        bool,
+        typer.Option(help="Keep the converted source document for troubleshooting."),
+    ] = False,
+) -> None:
+    """Patch a Google Doc structurally to preserve granular version history."""
+    local_file, target_remote = _resolve_target(target, remote_path)
+    try:
+        workspace = config.conversion_workspace()
+    except config.ConfigError as error:
+        _fail(str(error))
+    logger.debug("Using global conversion workspace: %s", workspace)
+    local_content = _read_local(local_file)
+    remote_content = _read_remote(target_remote)
+    changed = _show_diff(
+        remote_content,
+        local_content,
+        before_label=f"Google Doc: {target_remote}",
+        after_label=f"local: {local_file}",
+    )
+    if not changed:
+        console.print("[green]No meaningful content changes to patch.[/green]")
+        return
+    console.print(
+        "[yellow]Review the diff above carefully: the structural patch makes the Google Doc "
+        "match the local Markdown.[/yellow]"
+    )
+
+    temporary_remote = f"{workspace}/.gdrive-md-source-{uuid.uuid4().hex}.md"
+    temporary_created = False
+    temporary_id: str | None = None
+    client: DocsClient | None = None
+
+    try:
+        logger.info("Creating temporary Google-converted source in %s", workspace)
+        rclone.push(local_file, temporary_remote)
+        temporary_created = True
+        source_object = _wait_for_remote_object(temporary_remote)
+        temporary_id = source_object.object_id
+        target_object = rclone.stat(target_remote)
+        if not source_object.object_id or not target_object.object_id:
+            _fail("Drive did not return document IDs for source and target")
+
+        client = DocsClient.from_rclone(workspace)
+        source_document = client.get_document(source_object.object_id)
+        target_document = client.get_document(target_object.object_id)
+        target_blocks, source_blocks, regions = build_plan(target_document, source_document)
+
+        if not regions:
+            console.print("[green]Google Doc structure already matches the local Markdown.[/green]")
+            return
+
+        console.print(f"[cyan]Structural patch plan: {len(regions)} region(s)[/cyan]")
+        for number, region in enumerate(regions, start=1):
+            console.print(f"  {number}. {region.summary(target_blocks, source_blocks)}")
+
+        console.print(
+            "[yellow]The patch uses revision-locked Google Docs API operations. "
+            "It will not fall back to rclone replacement.[/yellow]"
+        )
+        if dry_run:
+            console.print("[green]Dry run completed; the target document was not changed.[/green]")
+            return
+        if not yes and not typer.confirm(f"Apply this structural patch to {target_remote}?"):
+            raise typer.Abort()
+
+        patcher = StructuralPatcher(
+            client,
+            target_document_id=target_object.object_id,
+            source_document=source_document,
+        )
+        patcher.apply(regions)
+        console.print("[green]Structural Google Docs patch completed successfully.[/green]")
+        logger.info("History-preserving structural patch completed")
+    except (rclone.RcloneError, GoogleApiError, PatchError) as error:
+        _fail(f"Structural patch failed: {error}")
+    finally:
+        if temporary_created and not keep_temporary:
+            try:
+                if client is not None and temporary_id:
+                    client.trash_drive_file(temporary_id)
+                else:
+                    rclone.delete_file(temporary_remote)
+                logger.info("Moved temporary conversion document to Drive trash")
+            except (rclone.RcloneError, GoogleApiError) as cleanup_error:
+                error_console.print(
+                    "[yellow]Warning:[/yellow] Unable to remove temporary document "
+                    f"{temporary_remote}: {cleanup_error}"
+                )
+
+
 @app.command("list")
 def list_command(
     remote_folder: Annotated[str, typer.Argument(help="Rclone path to a Drive folder.")],
@@ -497,6 +618,33 @@ def pair_remove(
     except config.ConfigError as error:
         _fail(str(error))
     console.print(f"[green]Removed pair {name}.[/green]")
+
+
+@workspace_app.command("set")
+def workspace_set(
+    remote_folder: Annotated[
+        str,
+        typer.Argument(help="Rclone folder used only for temporary conversion documents."),
+    ],
+) -> None:
+    """Set the global temporary conversion workspace."""
+    try:
+        path = config.save_conversion_workspace(remote_folder)
+    except config.ConfigError as error:
+        _fail(str(error))
+    console.print(f"[green]Conversion workspace set to {remote_folder.rstrip('/')}.[/green]")
+    console.print(f"config: {path}", markup=False)
+
+
+@workspace_app.command("show")
+def workspace_show() -> None:
+    """Show the global temporary conversion workspace."""
+    try:
+        workspace = config.conversion_workspace()
+    except config.ConfigError as error:
+        _fail(str(error))
+    console.print(f"workspace: {workspace}", markup=False)
+    console.print(f"config: {config.settings_path()}", markup=False)
 
 
 @app.command()
