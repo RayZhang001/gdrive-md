@@ -12,7 +12,10 @@ A synchronized document has two representations:
 Google Docs normalizes Markdown during import and export. Common changes include:
 
 * Trailing spaces used as Markdown hard line breaks.
+* A trailing backslash rewritten as the equivalent two-space Markdown hard break.
 * Escaped characters such as `\#` in link labels.
+* Soft-wrapped bold labels joined to their following paragraph text.
+* Escaped punctuation that does not change the rendered text.
 * Table delimiter alignment and cell padding.
 * Final blank lines.
 

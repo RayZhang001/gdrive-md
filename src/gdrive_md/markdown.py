@@ -12,7 +12,17 @@ import logging
 import re
 
 _TABLE_DELIMITER = re.compile(r"^:?-+:?$")
+_BOLD_LABEL = re.compile(r"^\*\*[^*]+:\*\*$")
+_ESCAPED_NUMBERED_LIST_MARKER = re.compile(r"^\s*\d+\\\.\s")
 logger = logging.getLogger(__name__)
+
+
+def _remove_backslash_hard_break(line: str) -> str:
+    """Remove one trailing backslash when it is a Markdown hard-break marker."""
+    trailing_backslashes = len(line) - len(line.rstrip("\\"))
+    if trailing_backslashes % 2:
+        return line[:-1]
+    return line
 
 
 def normalize_markdown(content: str) -> str:
@@ -20,14 +30,19 @@ def normalize_markdown(content: str) -> str:
     normalized: list[str] = []
 
     for original_line in content.splitlines():
-        line = original_line.rstrip().replace(r"\#", "#")
+        line = _remove_backslash_hard_break(original_line.rstrip()).replace(r"\#", "#")
+        if not _ESCAPED_NUMBERED_LIST_MARKER.match(line):
+            line = line.replace(r"\.", ".")
 
         if line.startswith("|") and line.endswith("|"):
             cells = [cell.strip() for cell in line[1:-1].split("|")]
             cells = ["---" if _TABLE_DELIMITER.fullmatch(cell) else cell for cell in cells]
             line = f"| {' | '.join(cells)} |"
 
-        normalized.append(line)
+        if normalized and line and _BOLD_LABEL.fullmatch(normalized[-1]):
+            normalized[-1] = f"{normalized[-1]} {line}"
+        else:
+            normalized.append(line)
 
     while normalized and not normalized[-1]:
         normalized.pop()

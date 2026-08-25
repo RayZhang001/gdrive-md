@@ -7,7 +7,9 @@ It supports a workflow in which collaborators edit a native Google Doc while a M
 ## Features
 
 * Compare local Markdown with a live Google Doc without downloading a managed temporary file.
-* Ignore formatting-only Markdown rewrites introduced by Google Docs, including table padding, escaped `#` characters, trailing whitespace, and final blank lines.
+* Ignore formatting-only Markdown rewrites introduced by Google Docs, including table padding,
+  escaped punctuation, equivalent trailing-backslash/two-space hard breaks, soft-wrapped bold
+  labels, trailing whitespace, and final blank lines.
 * Pull a Google Doc into a local Markdown file.
 * Align a local file with Google Docs' exported Markdown formatting when meaningful content matches.
 * Push Markdown into an existing native Google Doc without creating a second document.
